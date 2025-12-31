@@ -1,0 +1,125 @@
+version: '3.8'
+
+services:
+  # Main POS Application
+  hoorone-pos:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hoorone-pos-app
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"  # For SSL
+    environment:
+      - NODE_ENV=production
+    volumes:
+      # SSL certificates (for HTTPS)
+      - ./ssl:/etc/nginx/ssl:ro
+      # Custom nginx configuration (optional)
+      - ./custom-nginx.conf:/etc/nginx/nginx.conf:ro
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.hoorone.rule=Host(`pos.hooronehypermarket.com`)"
+      - "traefik.http.routers.hoorone.tls=true"
+      - "traefik.http.routers.hoorone.tls.certresolver=letsencrypt"
+    networks:
+      - hoorone-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Traefik Reverse Proxy (Optional - for SSL)
+  traefik:
+    image: traefik:v2.9
+    container_name: hoorone-traefik
+    restart: unless-stopped
+    command:
+      - "--api.dashboard=true"
+      - "--api.insecure=true"  # Remove in production
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.websecure.address=:443"
+      - "--certificatesresolvers.letsencrypt.acme.email=admin@hooronehypermarket.com"
+      - "--certificatesresolvers.letsencrypt.acme.storage=/acme.json"
+      - "--certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "8080:8080"  # Traefik dashboard
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./acme.json:/acme.json
+    networks:
+      - hoorone-network
+
+  # Backup Service (Optional)
+  backup:
+    image: alpine:latest
+    container_name: hoorone-backup
+    restart: unless-stopped
+    volumes:
+      - ./backups:/backups
+      - ./data:/data:ro  # Application data if stored locally
+    command: |
+      sh -c '
+        apk add --no-cache curl
+        while true; do
+          # Backup application data
+          tar -czf /backups/pos-backup-$$(date +%Y%m%d-%H%M%S).tar.gz /data
+          
+          # Keep only last 7 days of backups
+          find /backups -name "pos-backup-*.tar.gz" -mtime +7 -delete
+          
+          # Sleep for 24 hours
+          sleep 86400
+        done
+      '
+    networks:
+      - hoorone-network
+
+  # Monitoring (Optional)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: hoorone-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    networks:
+      - hoorone-network
+
+  # Nginx for monitoring
+  grafana:
+    image: grafana/grafana:latest
+    container_name: hoorone-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin123
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - hoorone-network
+
+volumes:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  hoorone-network:
+    driver: bridge
